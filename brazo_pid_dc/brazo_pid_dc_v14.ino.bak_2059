@@ -1,0 +1,821 @@
+/*
+  brazo_pid_dc_v14.ino  -  v1.4
+  ----------------------------------------------------------------------------
+  Control PID de POSICIÓN para 2 motores DC (TT130 con reductora) usando un
+  potenciómetro B10K acoplado al eje de cada articulación como sensor ABSOLUTO.
+  Placa: Arduino Nano R4 (Renesas RA4M1, lógica 5 V, ADC de 14 bits).
+
+  Articulaciones:
+    J0 = BASE   (rotación de todo el brazo, eje vertical -> casi sin gravedad)
+    J1 = HOMBRO (eje horizontal -> carga la gravedad de todo el brazo)
+    J2 = CODO   (servo en D9)
+    J3 = PINZA  (servo en D10)
+
+  Driver: L298N (ENA/IN1/IN2 y ENB/IN3/IN4, jumpers ENA y ENB QUITADOS).
+    También vale un TB6612FNG (PWMA/AIN1/AIN2 con STBY a 5 V).
+    El L298N pierde ~2 V internamente: el TT necesita más PWM para arrancar
+    (U_FRIC típico 15-40 %) y U_MAX limita la tensión media del motor.
+
+  Cambios v1.1: U_FRIC admite hasta 70 % (zona muerta grande del L298N) y
+  valor inicial 15 %.
+  Cambios v1.2: control de los 2 servos (codo y pinza) y comandos para el mando:
+    "s 2|3 grados" mueve un servo, "m q0 q1 s2 s3" fija las 4 consignas de
+    golpe (lo usa mando.py) e "i" devuelve límites y posiciones al PC.
+    La configuración de los DC no cambia: podéis copiar la vuestra de la v1.1.
+  Cambios v1.3: rampa distinta al SUBIR y al BAJAR (RATE_UP / RATE_DOWN):
+    el hombro sube en escalón (necesita todo el par) y baja en rampa (la
+    gravedad ayuda y frenar de golpe lo tumbaba). "r j sube [baja]" y
+    "g j kg [q_horiz]". La detección de "se mueve al revés" ya no salta por
+    una sobreoscilación pequeña frenando contra la gravedad (REVERSE_MIN_ERR).
+    "Bloqueo suave" (STALL_SOFT): si el hombro se atasca en PID, en vez de
+    frenar y soltarlo (y que se caiga) se queda SUJETO donde está, con la
+    consigna en su posición actual. Tiempo y avance mínimo por articulación.
+  Cambios v1.4 (quitar el tembleque del hombro):
+    · Compensación de rozamiento SUAVE: crece de 0 a U_FRIC en E_FRIC grados
+      en vez de saltar de −U_FRIC a +U_FRIC (era un "relé" que oscilaba).
+    · Banda muerta con HISTÉRESIS: entra con |e| < E_TOL y sólo sale con
+      |e| > E_TOL_OUT. P continuo en el borde de la banda.
+    · Limitador de pendiente de la salida (DU_MAX, %/s), opcional y
+      desactivado por defecto: suaviza golpes de PWM a costa de retraso.
+    · RATE_UP del hombro a 60 °/s: suaviza la "escalera" de consignas que
+      manda mando.py a 50 Hz (ahora el KV también actúa al subir).
+    · Comandos: "f j pct [e_fric]", "t j tol [tol_salida]", "d j %/s".
+    · SEPARACIÓN DE LA INTEGRAL (E_INT): sólo se integra cerca de la consigna.
+    · RECUPERACIÓN fuera de límites: si al activar el PID ("e" / OPTIONS) la
+      articulación está fuera de [Q_MIN, Q_MAX], vuelve sola al límite más
+      cercano siguiendo la rampa. El límite duro ya no la bloquea mientras se
+      acerque; sólo da FALLO si se ALEJA más de RECOVER_EXTRA grados respecto
+      a lo mejor que ha estado (motor al revés o calibración mal).
+    · BASE insensible a la corriente de los servos (sólo software): filtro de
+      posición más fuerte, banda muerta 2/3°, Ki bajo, rozamiento 10 % suave y
+      "ventana ciega": mientras un servo se mueve (y SERVO_BLANK_MS después) la
+      base no corrige errores menores de E_BLANK (el ruido de masa de los
+      servos se ve como un error falso de 1-3°).
+
+  Bucle de control:
+    · Periodo fijo Ts = 5 ms (200 Hz), con planificación por micros().
+    · Lectura: sobremuestreo x4 + filtro EMA suave.
+    · PID en forma paralela:  u = Kp·e + Ki·∫e·dt − Kd·dq/dt  (+ feed-forward)
+        - derivada sobre la MEDIDA (sin pico al cambiar la consigna) y filtrada
+        - anti-windup por integración condicional + límite del término I
+        - banda muerta de error (evita oscilar contra la holgura de la reductora)
+        - feed-forward de rozamiento de Coulomb (se suma en el sentido del error)
+        - feed-forward de gravedad opcional para el hombro: Kg·cos(q − q_horizontal)
+        - feed-forward de velocidad opcional (Kv·velocidad de la consigna en rampa)
+        - el integrador se congela mientras la consigna está en rampa
+    · Unidades: e en GRADOS, u en % de PWM (−100..100). Kp en %/°, Ki en %/(°·s),
+      Kd en %·s/°.  Son las mismas unidades que usa el documento de sintonía.
+    · Seguridad: límites software, corte si se sale del rango, detección de
+      potenciómetro desconectado y de motor bloqueado (stall).
+
+  Comandos por el Monitor Serie (115200, fin de línea "Nueva línea"):  escribe h
+  Log CSV (para Serial Plotter / Python):  t_ms,sp0,q0,u0,sp1,q1,u1
+  Las líneas que empiezan por '#' son mensajes, no datos.
+  ----------------------------------------------------------------------------
+*/
+
+#include <Arduino.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <Servo.h>
+
+// ============================================================================
+//                              CONFIGURACIÓN
+// ============================================================================
+#define NUM_JOINTS 2
+
+// Al arrancar: false = motores apagados hasta escribir "e" (RECOMENDADO hasta
+// haber verificado sentidos y calibración). true = mantiene la posición actual.
+const bool START_ENABLED = false;
+
+// ---- Pines -----------------------------------------------------------------
+// PWM del Nano R4: D3, D5, D6, D9, D10, D11.  D9/D10/D3/D11 se dejan a los servos.
+struct MotorPins { uint8_t pwm, in1, in2; };
+const MotorPins MOTOR_PINS[NUM_JOINTS] = {
+  { 6, 8, 12 },   // J0 BASE   : D6 -> ENA, D8 -> IN1, D12 -> IN2  (motor en OUT1/OUT2)
+  { 5, 4, 7  },   // J1 HOMBRO : D5 -> ENB, D4 -> IN3, D7  -> IN4  (motor en OUT3/OUT4)
+};
+const uint8_t POT_PINS[NUM_JOINTS] = { A0, A1 };
+const char* const JOINT_NAME[NUM_JOINTS] = { "BASE", "HOMBRO" };
+
+// ---- Sentido ---------------------------------------------------------------
+// +1 o −1. Debe cumplirse: PWM positivo  ->  el ángulo medido AUMENTA.
+// Se comprueba con "o <j> 25" (ver checklist). NUNCA compensar con Kp negativo.
+int8_t MOTOR_SIGN[NUM_JOINTS] = { +1, +1 };
+
+// ---- Calibración potenciómetro (ADC 14 bits: 0..16383) -> grados ----------
+// Dos puntos conocidos por articulación. Se obtienen con los comandos "a"/"b"
+// y luego se copian aquí. Si el pot crece al revés que el ángulo, la pendiente
+// sale negativa y no pasa nada.
+struct Calib { float adcA, degA, adcB, degB; };
+Calib CAL[NUM_JOINTS] = {
+  { 5266.0f, 0.0f, 16.0f, 90.0f },   // J0 (valores de EJEMPLO: ~300° eléctricos)
+  { 10653.0f, -20.0f, 14633.0f, 37.0f },  // J1 (valores de EJEMPLO)
+};
+
+// ---- Límites de la articulación (grados) ----------------------------------
+// Deben quedar DENTRO del recorrido del potenciómetro con margen (el B10K tiene
+// tope mecánico: si el motor lo empuja contra el tope, lo rompe).
+float Q_MIN[NUM_JOINTS] = { -4.3f,  -15.0 };
+float Q_MAX[NUM_JOINTS] = {  59.43f, 32.0f };
+const float LIMIT_MARGIN = 4.0f;          // ° fuera del límite -> sólo se permite mover hacia dentro
+const float HARD_MARGIN  = 12.0f;         // ° fuera del límite en PID -> FALLO y paro
+const float RECOVER_EXTRA = 5.0f;         // ° que puede ALEJARSE más allá de lo mejor alcanzado
+                                          //   mientras vuelve desde fuera de límites (si no, FALLO)
+
+// ---- Ganancias (se ajustan con "k") ------------------------------------
+// Base (J0): identificada con pid_tool.py (SIMC) el 11/12. Hombro (J1): pid_tool del 7/12.
+float KP[NUM_JOINTS] = { 1.309f, 1.478f };    // %/°
+float KI[NUM_JOINTS] = { 3.396f, 3.045f };   // base: SIMC (pid_tool 11/12). Si la base gira al mover el codo, bajad su Ki (p. ej. 1.0 o 0.3);    // %/(°·s)   (el hombro necesita I por la gravedad)
+float KD[NUM_JOINTS] = { 0.0072f, 0.1695f };  // %·s/°
+
+// Feed-forward de gravedad: u_ff = KG·cos(q − Q_HORIZ). 0 = desactivado.
+float KG[NUM_JOINTS]      = { 0.0f, 48.55f };   // ¡0 hasta volver a medirlo con las BATERÍAS! (88,22 era con la fuente: ahora lo lanza hacia arriba)
+float Q_HORIZ[NUM_JOINTS] = { 0.0f, 0.0f };  // ángulo (°) en el que el brazo está horizontal
+                                              // (ajústalo a vuestro convenio de ángulos)
+
+// Feed-forward de velocidad: u_v = KV·(velocidad de la consigna). Valor teórico
+// KV = 1/Kmotor, con Kmotor en (°/s)/% obtenido del ensayo en lazo abierto
+// (pid_tool.py identify). 0 = desactivado. Sólo actúa cuando hay rampa (RATE > 0).
+float KV[NUM_JOINTS]      = { 0.1226f, 0.0685f };   // %/(°/s)
+
+// U_MAX: para no pasar de 6 V medios en el TT con el L298N:
+//   U_MAX ≈ 100 · 6 / (V_fuente − 2)   (7,4 V -> 100 % · 9 V -> 85 % · 12 V -> 60 %)
+float U_MAX[NUM_JOINTS]   = { 70.0f, 100.0f }; // % saturación de PWM
+float U_FRIC[NUM_JOINTS]  = { 25.0f, 22.0f };  // base: arranca con 30 % (medido 11/12); 25 = algo menos, para no sobrecompensar;   // % rozamiento de Coulomb (medir con rampa "o", ver checklist)
+float E_TOL[NUM_JOINTS]   = { 2.0f, 0.8f };   // ° banda muerta: se ENTRA cuando |e| < E_TOL
+float E_TOL_OUT[NUM_JOINTS] = { 3.0f, 1.6f }; // ° y sólo se SALE cuando |e| > E_TOL_OUT (histéresis)
+float E_FRIC[NUM_JOINTS]  = { 2.0f, 3.0f };   // ° fuera de la banda en los que la compensación de
+                                              //   rozamiento crece de 0 a U_FRIC (0 = salto brusco, como antes)
+float DU_MAX[NUM_JOINTS]  = { 0.0f, 0.0f };   // %/s pendiente máxima de la salida del PID (0 = sin límite)
+                                              //   Desactivado: añade retraso y en simulación empeoraba algún caso.
+                                              //   Probad "d 1 1500" sólo si hay golpes bruscos al cambiar de sentido.
+float I_MAX[NUM_JOINTS]   = { 40.0f, 50.0f }; // % límite del término integral
+float E_INT[NUM_JOINTS]   = { 5.0f, 10.0f };  // ° separación de la integral: sólo integra si |e| < E_INT.
+                                              //   Con el mando la consigna va hasta 15° por delante; si integra
+                                              //   todo ese error se carga y al parar SE PASA (así salió la base de límites).
+// Rampa de la consigna en °/s (0 = escalón). Se usa RATE_UP cuando la consigna
+// AUMENTA el ángulo y RATE_DOWN cuando lo DISMINUYE. En el hombro: subir en
+// escalón (hace falta todo el par) y bajar en rampa (la gravedad empuja a favor).
+float RATE_UP[NUM_JOINTS]   = { 90.0f, 60.0f };   // hombro: 60 °/s > VMAX del mando (30 °/s)
+float RATE_DOWN[NUM_JOINTS] = { 90.0f, 20.0f };
+
+const uint32_t TS_US         = 5000;   // periodo de control (5 ms)
+const uint8_t  OVERSAMPLE    = 4;      // lecturas ADC promediadas
+const float    POS_EMA_ALPHA[NUM_JOINTS] = { 0.2f, 0.5f }; // 1 = sin filtro; menor = más filtro (y más retraso)
+                                       // base 0.2 (~22 ms): promedia el rizado de los servos (pulsos de 50 Hz)
+// Ventana ciega por servos: tras cualquier cambio de un servo, durante
+// SERVO_BLANK_MS, las articulaciones con BLANK_ON_SERVO no corrigen errores
+// menores de E_BLANK grados (ni integran). Errores mayores sí se corrigen.
+const uint32_t SERVO_BLANK_MS = 400;
+const bool     BLANK_ON_SERVO[NUM_JOINTS] = { true, false };
+const float    E_BLANK[NUM_JOINTS]        = { 4.0f, 0.0f };
+const float    D_FILTER_TAU  = 0.015f; // s, filtro paso bajo de la derivada
+const int      ADC_FAULT_LO  = 40;     // por debajo/encima -> pot desconectado o en el tope
+const int      ADC_FAULT_HI  = 16343;
+// Detección de motor bloqueado (saturado sin moverse), por articulación:
+//   STALL_MS: tiempo saturado sin avanzar STALL_MIN_MOVE grados -> bloqueo.
+//   STALL_SOFT = true (sólo en PID): no es fallo; la consigna pasa a la posición
+//   actual y el PID la SUJETA (aviso "# AVISO"). En el hombro evita que se caiga
+//   al soltarlo y deja que suba despacio. false: FALLO + freno (como antes).
+//   En lazo abierto ("o") siempre es FALLO.
+const uint32_t STALL_MS[NUM_JOINTS]       = { 1500, 3000 };
+const float    STALL_MIN_MOVE[NUM_JOINTS] = { 2.0f, 1.0f };
+const bool     STALL_SOFT[NUM_JOINTS]     = { false, true };
+const uint32_t REVERSE_MS    = 120;    // ms empujando en un sentido y moviéndose en el otro -> FALLO
+const float    REVERSE_MIN_VEL = 15.0f;// °/s mínimos para considerar que se mueve al revés
+const float    REVERSE_MIN_ERR = 8.0f; // ° de error mínimos (en PID) para considerarlo fallo:
+                                       // frenar una sobreoscilación pequeña contra la gravedad NO es fallo
+
+// ============================================================================
+//              CONFIGURACIÓN DE LOS SERVOS (nuevo en v1.2)
+// ============================================================================
+// En los comandos son las articulaciones 2 (CODO) y 3 (PINZA).
+#define NUM_SERVOS 2
+const uint8_t SERVO_PINS[NUM_SERVOS] = { 9, 10 };            // D9 codo, D10 pinza
+const char* const SERVO_NAME[NUM_SERVOS] = { "CODO", "PINZA" };
+// Límites (grados del servo, 0..180). AJUSTADLOS probando con "s 2 <g>" y
+// "s 3 <g>": el codo no debe chocar y la pinza no debe forzar al cerrar.
+float SERVO_MIN[NUM_SERVOS]  = {  10.0f, 0.0f };
+float SERVO_MAX[NUM_SERVOS]  = { 170.0f, 170.0f };
+float SERVO_INIT[NUM_SERVOS] = {  180.0f,  0.0f };   // posición al arrancar
+
+// ============================================================================
+//                                 ESTADO
+// ============================================================================
+enum Mode : uint8_t { MODE_OFF = 0, MODE_PID = 1, MODE_OPEN = 2 };
+
+struct Joint {
+  Mode  mode;
+  bool  fault;
+  int   raw;        // ADC promedio
+  float q;          // posición filtrada (°)
+  float qPrev;
+  float spTarget;   // consigna final (°)
+  float sp;         // consigna tras la rampa (°)
+  float iTerm;      // término integral (%)
+  float dTerm;      // término derivativo filtrado (%)
+  float u;          // salida del controlador (%), antes del signo del motor
+  float uOpen;      // PWM en lazo abierto (%)
+  float vel;        // velocidad estimada filtrada (°/s), sólo para protecciones
+  uint32_t stallStartMs;
+  uint32_t revStartMs;
+  float stallRefQ;
+  bool  inBand;     // dentro de la banda muerta (con histéresis)
+  float outBest;    // ° fuera de [Q_MIN, Q_MAX]: lo más cerca que ha estado (0 = dentro)
+};
+
+Joint J[NUM_JOINTS];
+uint32_t lastTickUs = 0;
+uint32_t t0Ms = 0;
+uint16_t logEvery = 0;      // 0 = sin log; n = una línea cada n ciclos
+uint16_t logCounter = 0;
+uint32_t maxLoopUs = 0;     // diagnóstico: tiempo máximo de cómputo de un ciclo
+uint32_t lastServoMoveMs = 0;  // último cambio de consigna de un servo (ventana ciega)
+
+Servo servos[NUM_SERVOS];
+float servoPos[NUM_SERVOS];
+
+char rxBuf[64];
+uint8_t rxLen = 0;
+
+// ============================================================================
+//                               HARDWARE
+// ============================================================================
+int readRawAdc(uint8_t j) {
+  long acc = 0;
+  for (uint8_t i = 0; i < OVERSAMPLE; i++) acc += analogRead(POT_PINS[j]);
+  return (int)(acc / OVERSAMPLE);
+}
+
+float rawToDeg(uint8_t j, float raw) {
+  const Calib& c = CAL[j];
+  return c.degA + (raw - c.adcA) * (c.degB - c.degA) / (c.adcB - c.adcA);
+}
+
+// pct > 0 debe hacer crecer el ángulo (una vez ajustado MOTOR_SIGN)
+void setMotor(uint8_t j, float pct) {
+  pct *= MOTOR_SIGN[j];
+  int duty = (int)(fabsf(pct) * 2.55f + 0.5f);
+  if (duty > 255) duty = 255;
+  const MotorPins& m = MOTOR_PINS[j];
+  if (duty == 0) {                       // libre (coast)
+    digitalWrite(m.in1, LOW);
+    digitalWrite(m.in2, LOW);
+  } else if (pct > 0) {
+    digitalWrite(m.in1, HIGH);
+    digitalWrite(m.in2, LOW);
+  } else {
+    digitalWrite(m.in1, LOW);
+    digitalWrite(m.in2, HIGH);
+  }
+  analogWrite(m.pwm, duty);
+}
+
+// Freno: bornes del motor en cortocircuito (IN1 = IN2 = HIGH). En L298N con EN
+// a HIGH y en TB6612 es "short brake". Frena mucho más rápido que dejarlo libre
+// y además ayuda a que el hombro no caiga por la gravedad.
+void brakeJoint(uint8_t j) {
+  const MotorPins& m = MOTOR_PINS[j];
+  digitalWrite(m.in1, HIGH);
+  digitalWrite(m.in2, HIGH);
+  analogWrite(m.pwm, 255);
+}
+
+void stopJoint(uint8_t j) {
+  J[j].u = 0;
+  J[j].uOpen = 0;
+  setMotor(j, 0);
+}
+
+void setServo(uint8_t k, float deg) {
+  deg = constrain(deg, SERVO_MIN[k], SERVO_MAX[k]);
+  if (fabsf(deg - servoPos[k]) > 0.3f) lastServoMoveMs = millis();   // se va a mover: ventana ciega
+  servoPos[k] = deg;
+  servos[k].write((int)(deg + 0.5f));
+}
+
+void setFault(uint8_t j, const char* why) {
+  if (!J[j].fault) {
+    Serial.print(F("# FALLO J")); Serial.print(j);
+    Serial.print(F(" (")); Serial.print(JOINT_NAME[j]); Serial.print(F("): "));
+    Serial.println(why);
+  }
+  J[j].fault = true;
+  J[j].mode = MODE_OFF;
+  J[j].u = 0;
+  J[j].uOpen = 0;
+  brakeJoint(j);
+}
+
+// ============================================================================
+//                                 CONTROL
+// ============================================================================
+void enablePID(uint8_t j) {
+  // Arranque sin salto: la consigna empieza donde está la articulación.
+  J[j].fault = false;
+  J[j].spTarget = constrain(J[j].q, Q_MIN[j], Q_MAX[j]);
+  J[j].sp = J[j].q;
+  J[j].iTerm = 0;
+  J[j].dTerm = 0;
+  J[j].qPrev = J[j].q;
+  J[j].stallStartMs = 0;
+  J[j].revStartMs = 0;
+  J[j].inBand = true;
+  // Fuera de límites: volver al límite más cercano (spTarget ya está recortado
+  // y la consigna sale de la posición actual, así que vuelve siguiendo la rampa).
+  float out = max(max(Q_MIN[j] - J[j].q, J[j].q - Q_MAX[j]), 0.0f);
+  J[j].outBest = out;
+  if (out > 0.5f) {
+    Serial.print(F("# J")); Serial.print(j); Serial.print(F(" (")); Serial.print(JOINT_NAME[j]);
+    Serial.print(F(") fuera de limites ")); Serial.print(out, 1);
+    Serial.print(F(" grados: volviendo a ")); Serial.println(J[j].spTarget, 1);
+  }
+  J[j].mode = MODE_PID;
+}
+
+void readSensor(uint8_t j) {
+  Joint& s = J[j];
+  s.raw = readRawAdc(j);
+  if (s.raw < ADC_FAULT_LO || s.raw > ADC_FAULT_HI) {
+    if (s.mode != MODE_OFF) setFault(j, "lectura del potenciometro fuera de rango (cable suelto o tope)");
+  }
+  float qNew = rawToDeg(j, (float)s.raw);
+  s.qPrev = s.q;
+  s.q = POS_EMA_ALPHA[j] * qNew + (1.0f - POS_EMA_ALPHA[j]) * s.q;
+  s.vel += 0.1f * ((s.q - s.qPrev) / (TS_US * 1e-6f) - s.vel);
+}
+
+float pidUpdate(uint8_t j, float dt) {
+  Joint& s = J[j];
+
+  // 1) Rampa de consigna (limita velocidad -> menos sobreoscilación y corriente)
+  //    Rampa distinta según el sentido: RATE_UP si la consigna sube, RATE_DOWN si baja.
+  float spOld = s.sp;
+  float d = s.spTarget - s.sp;
+  float rate = (d >= 0) ? RATE_UP[j] : RATE_DOWN[j];
+  if (rate > 0) {
+    float step = rate * dt;
+    s.sp += constrain(d, -step, step);
+  } else {
+    s.sp = s.spTarget;
+  }
+  float spVel = (rate > 0) ? (s.sp - spOld) / dt : 0.0f;   // °/s de la consigna
+  bool ramping = (rate > 0) && (fabsf(s.spTarget - s.sp) > 1e-3f || spVel != 0.0f);
+
+  // 2) Error con banda muerta
+  //    Histéresis: se entra con |e| < E_TOL y se sale con |e| > E_TOL_OUT, así
+  //    el ruido del potenciómetro no hace entrar y salir de la banda cada ciclo.
+  //    Fuera de la banda se usa el error "recortado" (|e| − E_TOL): P y la
+  //    compensación de rozamiento empiezan desde 0 en el borde, sin saltos.
+  float e = s.sp - s.q;
+  float ae = fabsf(e);
+  if (s.inBand) { if (ae > E_TOL_OUT[j]) s.inBand = false; }
+  else          { if (ae < E_TOL[j])     s.inBand = true;  }
+  bool inBand = s.inBand;
+  // Ventana ciega: justo después de mover un servo, los errores pequeños de
+  // esta articulación se ignoran (son ruido de masa, no movimiento real).
+  if (BLANK_ON_SERVO[j] && (millis() - lastServoMoveMs) < SERVO_BLANK_MS && ae < E_BLANK[j]) {
+    inBand = true;
+  }
+  float eUse = inBand ? 0.0f : (e > 0 ? ae - E_TOL[j] : -(ae - E_TOL[j]));
+
+  // 3) Términos
+  float P = KP[j] * eUse;
+
+  float dRaw = -KD[j] * (s.q - s.qPrev) / dt;          // derivada sobre la medida
+  float a = dt / (D_FILTER_TAU + dt);
+  s.dTerm += a * (dRaw - s.dTerm);
+
+  // Feed-forwards: gravedad + velocidad de la consigna + rozamiento de Coulomb.
+  // El rozamiento se suma en el sentido en que hay que moverse (NO se reescala
+  // la salida total, porque ésta incluye el par que sostiene la gravedad).
+  float ff = KG[j] * cosf((s.q - Q_HORIZ[j]) * (float)DEG_TO_RAD)
+           + KV[j] * spVel;
+  if (!inBand) {
+    // Rozamiento de Coulomb SUAVE: rampa de 0 a U_FRIC en E_FRIC grados.
+    // Un salto de ±U_FRIC actuaba como un relé y, con la holgura de la
+    // reductora, mantenía el brazo oscilando (tembleque).
+    float k = (E_FRIC[j] > 0) ? constrain(fabsf(eUse) / E_FRIC[j], 0.0f, 1.0f) : 1.0f;
+    ff += (e > 0 ? 1.0f : -1.0f) * U_FRIC[j] * k;
+  }
+
+  // 4) Integral con anti-windup: no integra dentro de la banda, mientras la
+  //    consigna está en rampa (el retraso de seguimiento no es error de régimen),
+  //    ni cuando la salida está saturada empujando en el mismo sentido.
+  float uTry = P + s.iTerm + s.dTerm + ff;
+  bool pushingSatHigh = (uTry >= U_MAX[j]) && (eUse > 0);
+  bool pushingSatLow  = (uTry <= -U_MAX[j]) && (eUse < 0);
+  bool nearSp = fabsf(e) < E_INT[j];                  // separación de la integral (ACR_L3, PID)
+  if (!inBand && !ramping && nearSp && !pushingSatHigh && !pushingSatLow) {
+    s.iTerm += KI[j] * eUse * dt;
+    s.iTerm = constrain(s.iTerm, -I_MAX[j], I_MAX[j]);
+  }
+
+  float u = P + s.iTerm + s.dTerm + ff;
+  u = constrain(u, -U_MAX[j], U_MAX[j]);
+
+  // 5) Limitador de pendiente: la salida no puede cambiar más de DU_MAX %/s
+  //    respecto a la del ciclo anterior (s.u). Evita golpes de PWM.
+  if (DU_MAX[j] > 0) {
+    float du = DU_MAX[j] * dt;
+    u = constrain(u, s.u - du, s.u + du);
+  }
+  return u;
+}
+
+// Protecciones comunes a lazo cerrado y abierto. Devuelve el PWM permitido.
+float applySafety(uint8_t j, float u) {
+  Joint& s = J[j];
+  // Fuera del rango permitido: sólo se deja mover HACIA dentro.
+  if (s.q > Q_MAX[j] + LIMIT_MARGIN && u > 0) u = 0;
+  if (s.q < Q_MIN[j] - LIMIT_MARGIN && u < 0) u = 0;
+
+  // Límite duro en PID: si aun así se ha salido mucho, algo va mal -> paro.
+  //   v1.4: si arrancó fuera de límites, puede estar más allá del límite duro
+  //   mientras VUELVE; sólo es fallo si se aleja RECOVER_EXTRA grados más que
+  //   lo mejor que ha estado (outBest). Dentro del rango, outBest = 0 y el
+  //   límite duro funciona como siempre (HARD_MARGIN).
+  if (s.mode == MODE_PID) {
+    float out = max(max(Q_MIN[j] - s.q, s.q - Q_MAX[j]), 0.0f);
+    if (out < s.outBest) s.outBest = out;
+    if (out > HARD_MARGIN && out > s.outBest + RECOVER_EXTRA) {
+      setFault(j, "fuera del limite duro y alejandose (revisa MOTOR_SIGN y la calibracion)");
+      return 0;
+    }
+  }
+
+  // Sentido invertido: el PWM empuja hacia un lado y la articulación se mueve
+  // con decisión hacia el otro, alejándose de la consigna (motor cableado al
+  // revés, MOTOR_SIGN mal, o la carga vence al motor).
+  bool awayFromSp = (s.mode != MODE_PID) ||
+                    ((s.sp - s.q) * s.vel < 0 && fabsf(s.sp - s.q) > REVERSE_MIN_ERR);
+  if (fabsf(u) > U_FRIC[j] + 5.0f && u * s.vel < 0 && fabsf(s.vel) > REVERSE_MIN_VEL && awayFromSp) {
+    uint32_t now = millis();
+    if (s.revStartMs == 0) s.revStartMs = now;
+    else if (now - s.revStartMs > REVERSE_MS) {
+      setFault(j, "se mueve al reves de lo que manda el PWM (revisa MOTOR_SIGN)");
+      return 0;
+    }
+  } else {
+    s.revStartMs = 0;
+  }
+
+  // Motor bloqueado: casi saturado y sin moverse durante STALL_MS.
+  float uLim = (s.mode == MODE_PID) ? U_MAX[j] : 100.0f;
+  if (fabsf(u) >= 0.9f * uLim && uLim > 0) {
+    uint32_t now = millis();
+    if (s.stallStartMs == 0) { s.stallStartMs = now; s.stallRefQ = s.q; }
+    if (fabsf(s.q - s.stallRefQ) > STALL_MIN_MOVE[j]) { s.stallStartMs = now; s.stallRefQ = s.q; }
+    else if (now - s.stallStartMs > STALL_MS[j]) {
+      if (s.mode == MODE_PID && STALL_SOFT[j]) {
+        // Bloqueo suave: renunciar a la consigna y sujetar la posición actual.
+        Serial.print(F("# AVISO J")); Serial.print(j);
+        Serial.print(F(" (")); Serial.print(JOINT_NAME[j]);
+        Serial.print(F("): no llega a la consigna, se queda sujeto en "));
+        Serial.println(s.q, 1);
+        s.spTarget = constrain(s.q, Q_MIN[j], Q_MAX[j]);
+        s.sp = s.spTarget;
+        s.stallStartMs = 0;
+        // Vaciar el integrador: si no, seguiría empujando con el valor acumulado
+        // hacia la consigna abandonada y, al soltarse el rozamiento, el brazo
+        // saldría disparado. La sujeción la dan KG (gravedad) y el PID desde cero.
+        s.iTerm = 0;
+        s.dTerm = 0;
+        float uHold = KG[j] * cosf((s.q - Q_HORIZ[j]) * (float)DEG_TO_RAD);
+        return constrain(uHold, -U_MAX[j], U_MAX[j]);
+      }
+      setFault(j, "motor bloqueado (saturado sin moverse)");
+      return 0;
+    }
+  } else {
+    s.stallStartMs = 0;
+  }
+  return u;
+}
+
+void controlStep(float dt) {
+  for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+    readSensor(j);
+    Joint& s = J[j];
+    float u = 0;
+    if (s.mode == MODE_PID)       u = pidUpdate(j, dt);
+    else if (s.mode == MODE_OPEN) u = s.uOpen;
+    if (s.mode != MODE_OFF) u = applySafety(j, u);
+    if (s.mode == MODE_OFF) u = 0;
+    s.u = u;
+    if (s.fault) brakeJoint(j);          // en fallo se mantiene frenado hasta "x"
+    else         setMotor(j, u);
+  }
+}
+
+// ============================================================================
+//                              LOG Y COMANDOS
+// ============================================================================
+void logLine() {
+  Serial.print(millis() - t0Ms);
+  for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+    Serial.print(','); Serial.print(J[j].sp, 2);
+    Serial.print(','); Serial.print(J[j].q, 2);
+    Serial.print(','); Serial.print(J[j].u, 1);
+  }
+  Serial.println();
+}
+
+void printHelp() {
+  Serial.println(F("# ---- Comandos (j = 0 BASE, 1 HOMBRO) ----"));
+  Serial.println(F("# e [j]          activar PID (mantiene la posicion actual)"));
+  Serial.println(F("# x [j]          parar motores y borrar fallos"));
+  Serial.println(F("# s j grados     consigna de posicion (j = 2 CODO y 3 PINZA mueven los servos)"));
+  Serial.println(F("# m q0 q1 s2 s3  las 4 consignas a la vez (lo usa mando.py)"));
+  Serial.println(F("# i              limites y posiciones en formato para el PC"));
+  Serial.println(F("# o j pct        lazo abierto: PWM directo -100..100 (prueba de sentido / identificacion)"));
+  Serial.println(F("# k j kp ki kd   ganancias (forma paralela, %/grado)"));
+  Serial.println(F("# g j kg [qh]    feed-forward de gravedad (%) [y angulo horizontal]"));
+  Serial.println(F("# v j kv         feed-forward de velocidad (%/(grado/s)), solo con rampa"));
+  Serial.println(F("# f j pct [ef]   rozamiento de Coulomb (%) [y grados de rampa]"));
+  Serial.println(F("# u j pct        saturacion de PWM"));
+  Serial.println(F("# t j tol [out]  banda muerta: entra con tol, sale con out (def. 2*tol)"));
+  Serial.println(F("# d j pct/s      pendiente maxima del PWM en PID (0 = sin limite)"));
+  Serial.println(F("# r j sube [baja] rampa en grados/s al subir [y al bajar] (0 = escalon)"));
+  Serial.println(F("# a j grados     calibrar: punto A = posicion actual"));
+  Serial.println(F("# b j grados     calibrar: punto B = posicion actual"));
+  Serial.println(F("# l n            log CSV cada n ciclos (0 = off; 1 = 200 Hz; 2 = 100 Hz)"));
+  Serial.println(F("# p              estado y configuracion"));
+}
+
+void printStatus() {
+  for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+    const Joint& s = J[j];
+    Serial.print(F("# J")); Serial.print(j); Serial.print(' '); Serial.print(JOINT_NAME[j]);
+    Serial.print(F(" modo=")); Serial.print(s.mode == MODE_PID ? "PID" : (s.mode == MODE_OPEN ? "ABIERTO" : "OFF"));
+    Serial.print(F(" fallo=")); Serial.print(s.fault ? "SI" : "no");
+    Serial.print(F(" raw=")); Serial.print(s.raw);
+    Serial.print(F(" q=")); Serial.print(s.q, 2);
+    Serial.print(F(" sp=")); Serial.print(s.spTarget, 2);
+    Serial.print(F(" u=")); Serial.println(s.u, 1);
+    Serial.print(F("#    Kp=")); Serial.print(KP[j], 4);
+    Serial.print(F(" Ki=")); Serial.print(KI[j], 4);
+    Serial.print(F(" Kd=")); Serial.print(KD[j], 4);
+    Serial.print(F(" Kg=")); Serial.print(KG[j], 2);
+    Serial.print(F(" Qh=")); Serial.print(Q_HORIZ[j], 1);
+    Serial.print(F(" Kv=")); Serial.print(KV[j], 4);
+    Serial.print(F(" Ufric=")); Serial.print(U_FRIC[j], 1);
+    Serial.print(F(" Efric=")); Serial.print(E_FRIC[j], 1);
+    Serial.print(F(" Umax=")); Serial.print(U_MAX[j], 1);
+    Serial.print(F(" tol=")); Serial.print(E_TOL[j], 2);
+    Serial.print(F("/")); Serial.print(E_TOL_OUT[j], 2);
+    Serial.print(F(" dUmax=")); Serial.print(DU_MAX[j], 0);
+    Serial.print(F(" rate_up=")); Serial.print(RATE_UP[j], 1);
+    Serial.print(F(" rate_down=")); Serial.println(RATE_DOWN[j], 1);
+    Serial.print(F("#    CAL {")); Serial.print(CAL[j].adcA, 0); Serial.print(F("f, "));
+    Serial.print(CAL[j].degA, 1); Serial.print(F("f, ")); Serial.print(CAL[j].adcB, 0);
+    Serial.print(F("f, ")); Serial.print(CAL[j].degB, 1); Serial.println(F("f }"));
+  }
+  for (uint8_t k = 0; k < NUM_SERVOS; k++) {
+    Serial.print(F("# J")); Serial.print(NUM_JOINTS + k); Serial.print(' '); Serial.print(SERVO_NAME[k]);
+    Serial.print(F(" (servo) pos=")); Serial.print(servoPos[k], 1);
+    Serial.print(F(" min=")); Serial.print(SERVO_MIN[k], 1);
+    Serial.print(F(" max=")); Serial.println(SERVO_MAX[k], 1);
+  }
+  Serial.print(F("# Ts=")); Serial.print(TS_US); Serial.print(F(" us, computo max=")); Serial.print(maxLoopUs);
+  Serial.println(F(" us"));
+}
+
+bool parseJoint(const char* tok, uint8_t& j) {
+  if (!tok) return false;
+  int v = atoi(tok);
+  if (v < 0 || v >= NUM_JOINTS) { Serial.println(F("# articulacion invalida")); return false; }
+  j = (uint8_t)v;
+  return true;
+}
+
+bool parseFloat(const char* tok, float& out) {
+  if (!tok) { Serial.println(F("# falta un numero")); return false; }
+  char* end;
+  out = (float)strtod(tok, &end);
+  if (end == tok) { Serial.println(F("# numero invalido")); return false; }
+  return true;
+}
+
+void handleCommand(char* line) {
+  char* cmd = strtok(line, " ,\t");
+  if (!cmd) return;
+  char* t1 = strtok(NULL, " ,\t");
+  char* t2 = strtok(NULL, " ,\t");
+  char* t3 = strtok(NULL, " ,\t");
+  char* t4 = strtok(NULL, " ,\t");
+  uint8_t j;
+  float v1, v2, v3;
+
+  switch (cmd[0]) {
+    case 'h': case '?': printHelp(); break;
+
+    case 'e':
+      if (t1) { if (parseJoint(t1, j)) enablePID(j); }
+      else for (uint8_t i = 0; i < NUM_JOINTS; i++) enablePID(i);
+      Serial.println(F("# PID activado"));
+      break;
+
+    case 'x':
+      if (t1) { if (parseJoint(t1, j)) { J[j].mode = MODE_OFF; J[j].fault = false; stopJoint(j); } }
+      else for (uint8_t i = 0; i < NUM_JOINTS; i++) { J[i].mode = MODE_OFF; J[i].fault = false; stopJoint(i); }
+      Serial.println(F("# motores parados"));
+      break;
+
+    case 's': {
+      int idx = t1 ? atoi(t1) : -1;
+      if (idx >= NUM_JOINTS && idx < NUM_JOINTS + NUM_SERVOS) {          // servo
+        if (parseFloat(t2, v1)) {
+          uint8_t k = idx - NUM_JOINTS;
+          if (v1 < SERVO_MIN[k] || v1 > SERVO_MAX[k]) Serial.println(F("# consigna recortada a los limites"));
+          setServo(k, v1);
+        }
+      } else if (parseJoint(t1, j) && parseFloat(t2, v1)) {                 // motor DC
+        if (J[j].mode != MODE_PID) enablePID(j);
+        float c = constrain(v1, Q_MIN[j], Q_MAX[j]);
+        if (c != v1) Serial.println(F("# consigna recortada a los limites"));
+        J[j].spTarget = c;
+      }
+      break;
+    }
+
+    case 'm': {   // m q0 q1 s2 s3: las 4 consignas de golpe (mando). Silencioso.
+      char* tk[NUM_JOINTS + NUM_SERVOS] = { t1, t2, t3, t4 };
+      float val[NUM_JOINTS + NUM_SERVOS];
+      for (uint8_t i = 0; i < NUM_JOINTS + NUM_SERVOS; i++) {
+        if (!tk[i]) return;                                  // línea incompleta: se ignora
+        char* end;
+        val[i] = (float)strtod(tk[i], &end);
+        if (end == tk[i]) return;
+      }
+      // Los DC sólo obedecen si el PID está activo y sin fallo (se activan con "e").
+      for (uint8_t i = 0; i < NUM_JOINTS; i++)
+        if (J[i].mode == MODE_PID && !J[i].fault) J[i].spTarget = constrain(val[i], Q_MIN[i], Q_MAX[i]);
+      for (uint8_t k = 0; k < NUM_SERVOS; k++) setServo(k, val[NUM_JOINTS + k]);
+      break;
+    }
+
+    case 'i':     // I idx min max pos estado   (estado: 0 OFF, 1 PID, 2 ABIERTO, 9 FALLO)
+      for (uint8_t i = 0; i < NUM_JOINTS; i++) {
+        Serial.print(F("I ")); Serial.print(i); Serial.print(' ');
+        Serial.print(Q_MIN[i], 2); Serial.print(' '); Serial.print(Q_MAX[i], 2); Serial.print(' ');
+        Serial.print(J[i].q, 2); Serial.print(' ');
+        Serial.println(J[i].fault ? 9 : (int)J[i].mode);
+      }
+      for (uint8_t k = 0; k < NUM_SERVOS; k++) {
+        Serial.print(F("I ")); Serial.print(NUM_JOINTS + k); Serial.print(' ');
+        Serial.print(SERVO_MIN[k], 2); Serial.print(' '); Serial.print(SERVO_MAX[k], 2); Serial.print(' ');
+        Serial.print(servoPos[k], 2); Serial.println(F(" 1"));
+      }
+      break;
+
+    case 'o':
+      if (parseJoint(t1, j) && parseFloat(t2, v1)) {
+        J[j].fault = false;
+        J[j].stallStartMs = 0;
+        J[j].revStartMs = 0;
+        J[j].uOpen = constrain(v1, -100.0f, 100.0f);
+        J[j].mode = MODE_OPEN;
+      }
+      break;
+
+    case 'k':
+      if (parseJoint(t1, j) && parseFloat(t2, v1) && parseFloat(t3, v2) && parseFloat(t4, v3)) {
+        // Mantener la contribución integral al cambiar Ki (sin salto)
+        KP[j] = v1; KI[j] = v2; KD[j] = v3;
+        if (KI[j] == 0) J[j].iTerm = 0;
+        Serial.println(F("# ganancias actualizadas"));
+      }
+      break;
+
+    case 'g':
+      if (parseJoint(t1, j) && parseFloat(t2, v1)) {
+        KG[j] = v1;
+        if (t3 && parseFloat(t3, v2)) Q_HORIZ[j] = v2;   // opcional: ángulo horizontal
+      }
+      break;
+    case 'v': if (parseJoint(t1, j) && parseFloat(t2, v1)) KV[j] = v1; break;
+    case 'f':
+      if (parseJoint(t1, j) && parseFloat(t2, v1)) {
+        U_FRIC[j] = constrain(v1, 0.0f, 70.0f);
+        if (t3 && parseFloat(t3, v2)) E_FRIC[j] = fabsf(v2);
+      }
+      break;
+    case 'u': if (parseJoint(t1, j) && parseFloat(t2, v1)) U_MAX[j] = constrain(v1, 5.0f, 100.0f); break;
+    case 't':
+      if (parseJoint(t1, j) && parseFloat(t2, v1)) {
+        E_TOL[j] = fabsf(v1);
+        E_TOL_OUT[j] = 2.0f * E_TOL[j];                     // por defecto, el doble
+        if (t3 && parseFloat(t3, v2)) E_TOL_OUT[j] = max(fabsf(v2), E_TOL[j]);
+      }
+      break;
+    case 'd': if (parseJoint(t1, j) && parseFloat(t2, v1)) DU_MAX[j] = fabsf(v1); break;
+    case 'r':
+      if (parseJoint(t1, j) && parseFloat(t2, v1)) {
+        RATE_UP[j] = fabsf(v1);
+        RATE_DOWN[j] = fabsf(v1);                          // "r j x": igual en los dos sentidos
+        if (t3 && parseFloat(t3, v2)) RATE_DOWN[j] = fabsf(v2);
+      }
+      break;
+
+    case 'a': case 'b':
+      if (parseJoint(t1, j) && parseFloat(t2, v1)) {
+        long acc = 0;
+        for (int i = 0; i < 64; i++) acc += analogRead(POT_PINS[j]);
+        float raw = acc / 64.0f;
+        if (cmd[0] == 'a') { CAL[j].adcA = raw; CAL[j].degA = v1; }
+        else               { CAL[j].adcB = raw; CAL[j].degB = v1; }
+        Serial.print(F("# punto ")); Serial.print(cmd[0]); Serial.print(F(" raw="));
+        Serial.print(raw, 1); Serial.print(F(" -> ")); Serial.print(v1, 1); Serial.println(F(" grados"));
+        Serial.println(F("# (copia la linea CAL de 'p' al codigo para que sea permanente)"));
+        // Re-sincronizar el filtro para que no haya salto
+        J[j].q = J[j].qPrev = rawToDeg(j, raw);
+        if (J[j].mode == MODE_PID) enablePID(j);
+      }
+      break;
+
+    case 'l':
+      if (parseFloat(t1, v1)) {
+        logEvery = (uint16_t)max(0.0f, v1);
+        logCounter = 0;
+        t0Ms = millis();
+        if (logEvery) Serial.println(F("t_ms,sp0,q0,u0,sp1,q1,u1"));
+      }
+      break;
+
+    case 'p': printStatus(); break;
+
+    default: Serial.println(F("# comando desconocido (h = ayuda)")); break;
+  }
+}
+
+void pollSerial() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (rxLen > 0) {
+        rxBuf[rxLen] = '\0';
+        handleCommand(rxBuf);
+        rxLen = 0;
+      }
+    } else if (rxLen < sizeof(rxBuf) - 1) {
+      rxBuf[rxLen++] = c;
+    }
+  }
+}
+
+// ============================================================================
+//                             SETUP / LOOP
+// ============================================================================
+void setup() {
+  Serial.begin(115200);
+  analogReadResolution(14);
+
+  for (uint8_t j = 0; j < NUM_JOINTS; j++) {
+    pinMode(MOTOR_PINS[j].pwm, OUTPUT);
+    pinMode(MOTOR_PINS[j].in1, OUTPUT);
+    pinMode(MOTOR_PINS[j].in2, OUTPUT);
+    stopJoint(j);
+
+    // El potenciómetro es ABSOLUTO: no hace falta homing con final de carrera,
+    // la posición se conoce desde el primer instante.
+    J[j].raw = readRawAdc(j);
+    J[j].q = J[j].qPrev = rawToDeg(j, (float)J[j].raw);
+    J[j].mode = MODE_OFF;
+    J[j].fault = false;
+    if (START_ENABLED) enablePID(j);
+  }
+
+  for (uint8_t k = 0; k < NUM_SERVOS; k++) {
+    servos[k].attach(SERVO_PINS[k]);
+    setServo(k, SERVO_INIT[k]);
+  }
+
+  t0Ms = millis();
+  lastTickUs = micros();
+  Serial.println(F("# brazo_pid_dc v1.4 listo. Escribe h para ayuda."));
+}
+
+void loop() {
+  pollSerial();
+
+  uint32_t now = micros();
+  if ((uint32_t)(now - lastTickUs) >= TS_US) {
+    // Si nos hemos retrasado mucho (p.ej. por Serial), no intentar recuperar ciclos.
+    if ((uint32_t)(now - lastTickUs) > 4 * TS_US) lastTickUs = now;
+    else lastTickUs += TS_US;
+
+    const float dt = TS_US * 1e-6f;
+    controlStep(dt);
+
+    if (logEvery && ++logCounter >= logEvery) {
+      logCounter = 0;
+      logLine();
+    }
+
+    uint32_t busy = micros() - now;
+    if (busy > maxLoopUs) maxLoopUs = busy;
+  }
+}
